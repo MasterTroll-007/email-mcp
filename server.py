@@ -5,6 +5,7 @@ import asyncio
 import os
 import smtplib
 import ssl
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from email.headerregistry import Address
@@ -17,6 +18,8 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from mcp_types import ElicitRequest, ElicitRequestFormParams, ElicitResult, InputRequiredResult
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
+
+IS_WINDOWS = sys.platform == "win32"
 
 
 def mailbox(value: str) -> str:
@@ -64,6 +67,56 @@ async def approve(ctx: Context, draft: Draft, preview: str) -> bool | InputRequi
     return answer.action == "accept" and answer.data == "SEND"
 
 
+def confirm_windows(headers: str, body: str) -> bool:
+    """Run the entire local review on one worker thread."""
+    import tkinter as tk
+    from tkinter import ttk
+
+    class Confirmation(tk.Tk):
+        approved = False
+
+        def confirm(self):
+            self.quit()
+            self.approved = True
+
+        def report_callback_exception(self, *_):
+            # Tk normally prints callback errors to stderr.
+            self.approved = False
+            self.quit()
+
+    window = Confirmation()
+    try:
+        window.title("Email MCP - Confirm live delivery")
+        window.minsize(480, 360)
+        window.protocol("WM_DELETE_WINDOW", window.quit)
+        window.bind("<Escape>", lambda _: window.quit())
+
+        buttons = ttk.Frame(window, padding=10)
+        buttons.pack(side="bottom", fill="x")
+        cancel = ttk.Button(buttons, text="Cancel", command=window.quit, default="active")
+        cancel.pack(side="right")
+        ttk.Button(buttons, text="Send email", command=window.confirm).pack(side="right", padx=8)
+
+        for label, value, height, expand in (
+            ("Message headers", headers, 7, False),
+            ("Message body (untrusted plain text)", body, 16, True),
+        ):
+            frame = ttk.LabelFrame(window, text=label, padding=6)
+            frame.pack(fill="both", expand=expand, padx=10, pady=4)
+            text = tk.Text(frame, width=80, height=height, wrap="word")
+            scroll = ttk.Scrollbar(frame, command=text.yview)
+            scroll.pack(side="right", fill="y")
+            text.insert("1.0", value)
+            text.configure(state="disabled", yscrollcommand=scroll.set)
+            text.pack(fill="both", expand=True)
+
+        cancel.focus_set()
+        window.mainloop()
+        return window.approved
+    finally:
+        window.destroy()
+
+
 def make_server(
     sender: str = "demo@example.org",
     reply_to: str | None = None,
@@ -75,17 +128,19 @@ def make_server(
     from_header = Address(display_name=sender_name.strip(), addr_spec=mailbox(sender))
     reply_to = mailbox(reply_to) if reply_to else None
     pending: Draft | None = None
+    latest_id: str | None = None
 
     @server.tool
     async def create_draft(to: str, subject: str, body: str) -> dict[str, str]:
         """Prepare one plain-text email. Replaces any unsent draft in this session."""
-        nonlocal pending
+        nonlocal pending, latest_id
         body = body.replace("\r\n", "\n")
         if not subject.strip() or len(subject) > 200 or not subject.isprintable():
             raise ToolError("Use a single-line subject of 1–200 printable characters.")
         if not body.strip() or len(body) > 8000 or not body.replace("\n", "").isprintable():
             raise ToolError("Use a plain-text body of 1–8000 characters without control codes.")
         pending = Draft(mailbox(to), subject, body)
+        latest_id = pending.id
         return {"draft_id": pending.id, "mode": "demo" if deliver is None else "live"}
 
     @server.tool(annotations={"destructiveHint": True, "openWorldHint": True})
@@ -98,9 +153,10 @@ def make_server(
 
         mode = "DEMO - no email will be sent" if deliver is None else "LIVE - send one email"
         reply = f"Reply-To: {reply_to}\n" if reply_to else ""
+        headers = f"From: {from_header}\n{reply}To: {draft.to}\nSubject: {draft.subject}"
         preview = (
-            f"{mode}\nFrom: {from_header}\n{reply}To: {draft.to}\nSubject: {draft.subject}\n\n"
-            f"{draft.body}\n\n--- End of email ---\nType SEND to approve this exact message."
+            f"{mode}\n{headers}\n\n{draft.body}\n\n--- End of email ---\n"
+            "Type SEND to approve this exact message."
         )
         decision = await approve(ctx, draft, preview)
         if isinstance(decision, InputRequiredResult):
@@ -110,7 +166,15 @@ def make_server(
         if pending is not draft:
             raise ToolError("Draft changed during review. Nothing sent by this call.")
         pending = None
-        if not decision:
+        if decision and deliver is not None and IS_WINDOWS:
+            try:
+                decision = await asyncio.to_thread(confirm_windows, headers, draft.body)
+            except Exception:
+                raise ToolError("Windows confirmation unavailable. Draft discarded.") from None
+            # A replacement may itself have been consumed while the window was open.
+            if latest_id != draft.id:
+                raise ToolError("Draft changed during review. Nothing sent by this call.")
+        if decision is not True:
             return "Not approved. Draft discarded."
         if deliver is None:
             return "Demo approved. No SMTP connection was made."

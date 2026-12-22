@@ -46,6 +46,13 @@ the exact word `SEND`. The send tool accepts only a draft ID. Changing the recip
 requires a new draft and a new review. If a draft is replaced while a review is open, the old
 approval cannot send the replacement.
 
+**Live delivery on Windows** requires an interactive desktop and Python with Tkinter (Tcl/Tk).
+After the client accepts `SEND`, the server opens its own window. Check From, Reply-To if present,
+To and Subject above the separately scrollable message body. Only **Send email** permits SMTP.
+**Cancel** has initial focus. Cancel, Escape and closing the window all discard the draft.
+If the window cannot open, the server also discards the draft without contacting SMTP.
+Demo mode and other operating systems use only the client review.
+
 The server consumes the draft before contacting SMTP. If the connection drops after submission,
 delivery may have succeeded. Check the mailbox or provider logs before creating another draft.
 SMTP acceptance does not guarantee inbox delivery.
@@ -85,11 +92,11 @@ the argument list. Restart the server and verify the **LIVE** label and sender b
 | `SMTP_PASSWORD` | SMTP password or provider-issued app password |
 | `SMTP_REPLY_TO` | Optional mailbox for replies |
 
-**Trust boundary.** Use one stdio process per user. The client controls the approval form.
-A client that fabricates answers or approves automatically can authorize delivery. Use a client
-that shows the complete message as plain text and waits for a person. Keep credentials out of
-prompts, tool arguments and version control. An agent with unrestricted shell access under the
-same account may still be able to access local secrets.
+**Trust boundary.** Use one stdio process per user and a client that shows the complete message
+as plain text and waits for a person. Outside Windows, a client that fabricates approval can
+authorize delivery. On Windows, the client cannot approve the second check through MCP.
+An agent with full access as the same OS user could still automate the window, change the server
+or access local secrets. Keep credentials out of prompts, tool arguments and version control.
 
 ## Development
 
@@ -100,6 +107,7 @@ uv run --locked ruff check .
 uv run --locked ruff format --check .
 ```
 
-[Tests](tests/test_server.py) use a real MCP client and a fake SMTP connection. They cover
-recipient and header validation, approval, cancellation, stale drafts, replay, uncertain delivery
-and a subprocess round trip in demo mode. [CI](.github/workflows/ci.yml) runs on Linux and Windows.
+[Tests](tests/test_server.py) use a real MCP client and mock both the Windows dialog and SMTP.
+They cover recipient and header validation, approval, cancellation, stale drafts, replay,
+uncertain delivery and a subprocess round trip in demo mode.
+[CI](.github/workflows/ci.yml) runs on Linux and Windows.

@@ -2,6 +2,7 @@ import asyncio
 import smtplib
 import ssl
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -11,10 +12,20 @@ from fastmcp.client.elicitation import ElicitResult
 from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
 
+import server
 from server import live_server
 
 MAIL = {"to": "alex@example.com", "subject": "Zpráva", "body": "Hello,\n\nDíky!"}
 SERVER = Path(__file__).resolve().parents[1] / "server.py"
+
+
+@pytest.fixture(autouse=True)
+def confirm_windows(monkeypatch):
+    # Exercise the Windows path on both CI platforms without opening a window.
+    confirm = MagicMock(return_value=True)
+    monkeypatch.setattr(server, "IS_WINDOWS", True)
+    monkeypatch.setattr(server, "confirm_windows", confirm)
+    return confirm
 
 
 @pytest.fixture(autouse=True)
@@ -35,22 +46,31 @@ async def approve(*args):
     return ElicitResult(action="accept", content={"value": "SEND"})
 
 
-async def draft(client):
-    result = await client.call_tool("create_draft", MAIL)
+async def draft(client, **changes):
+    result = await client.call_tool("create_draft", MAIL | changes)
     return {"draft_id": result.data["draft_id"]}
 
 
 @pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
 @pytest.mark.parametrize("name", [None, "Nováková, Alice"])
-async def test_review_matches_delivery_and_cannot_be_replayed(smtp, monkeypatch, mode, name):
+async def test_review_matches_delivery_and_cannot_be_replayed(
+    smtp, confirm_windows, monkeypatch, mode, name
+):
     if name:
         monkeypatch.setenv("SMTP_FROM_NAME", name)
     previews = []
 
     async def review(message, *args):
+        confirm_windows.assert_not_called()
         previews.append(message)
         return await approve()
 
+    def confirm(headers, body):
+        assert len(previews) == 1
+        smtp.assert_not_called()
+        return True
+
+    confirm_windows.side_effect = confirm
     async with Client(live_server(), mode=mode, elicitation_handler=review) as client:
         ref = await draft(client)
         smtp.assert_not_called()
@@ -66,12 +86,16 @@ async def test_review_matches_delivery_and_cannot_be_replayed(smtp, monkeypatch,
     smtp.return_value.login.assert_called_once_with("sender@example.org", "test-only")
     smtp.return_value.send_message.assert_called_once()
     message = smtp.return_value.send_message.call_args.args[0]
-    for header, value in {
+    headers = {
         "From": '"Nováková, Alice" <sender@example.org>' if name else "sender@example.org",
         "Reply-To": "replies@example.org",
         "To": MAIL["to"],
         "Subject": MAIL["subject"],
-    }.items():
+    }
+    confirm_windows.assert_called_once_with(
+        "\n".join(f"{key}: {value}" for key, value in headers.items()), MAIL["body"]
+    )
+    for header, value in headers.items():
         assert message[header] == value
         assert f"{header}: {value}\n" in previews[0]
     assert MAIL["body"] in previews[0]
@@ -86,20 +110,68 @@ def test_sender_name_rejects_header_injection(monkeypatch, smtp):
     smtp.assert_not_called()
 
 
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
 @pytest.mark.parametrize("action", ["decline", "cancel", "wrong word"])
-async def test_approval_is_explicit(smtp, action):
+async def test_approval_is_explicit(smtp, confirm_windows, mode, action):
     async def reject(*args):
         if action == "wrong word":
             return ElicitResult(action="accept", content={"value": "yes"})
         return ElicitResult(action=action)
 
-    async with Client(live_server(), elicitation_handler=reject) as client:
+    async with Client(live_server(), mode=mode, elicitation_handler=reject) as client:
         ref = await draft(client)
         result = await client.call_tool("send_approved_email", ref)
         assert "Not approved" in result.data
         with pytest.raises(ToolError):
             await client.call_tool("send_approved_email", ref)
+    confirm_windows.assert_not_called()
     smtp.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+@pytest.mark.parametrize("unavailable", [False, True])
+async def test_windows_confirmation_fails_closed(
+    smtp, confirm_windows, monkeypatch, mode, unavailable, caplog
+):
+    monkeypatch.delenv("SMTP_REPLY_TO")
+    body = "To: other@example.org\nPrivate text".ljust(8000, "x")
+    confirm_windows.return_value = False
+    if unavailable:
+        confirm_windows.side_effect = ImportError("private detail")
+
+    async with Client(live_server(), mode=mode, elicitation_handler=approve) as client:
+        ref = await draft(client, body=body)
+        if unavailable:
+            with pytest.raises(ToolError, match="confirmation unavailable") as error:
+                await client.call_tool("send_approved_email", ref)
+            assert "private detail" not in str(error.value)
+        else:
+            result = await client.call_tool("send_approved_email", ref)
+            assert "Not approved" in result.data
+        with pytest.raises(ToolError):
+            await client.call_tool("send_approved_email", ref)
+    confirm_windows.assert_called_once_with(
+        f"From: sender@example.org\nTo: {MAIL['to']}\nSubject: {MAIL['subject']}", body
+    )
+    assert "private detail" not in caplog.text and "Private text" not in caplog.text
+    smtp.assert_not_called()
+
+
+async def test_demo_skips_windows_confirmation(smtp, confirm_windows):
+    async with Client(server.make_server(), elicitation_handler=approve) as client:
+        result = await client.call_tool("send_approved_email", await draft(client))
+        assert result.data == "Demo approved. No SMTP connection was made."
+    confirm_windows.assert_not_called()
+    smtp.assert_not_called()
+
+
+async def test_non_windows_needs_only_client_approval(smtp, confirm_windows, monkeypatch):
+    monkeypatch.setattr(server, "IS_WINDOWS", False)
+    async with Client(live_server(), elicitation_handler=approve) as client:
+        result = await client.call_tool("send_approved_email", await draft(client))
+        assert result.data == "Accepted by the SMTP server."
+    confirm_windows.assert_not_called()
+    smtp.assert_called_once()
 
 
 async def test_no_confirmation_support_means_no_delivery(smtp):
@@ -137,7 +209,7 @@ async def test_agent_cannot_supply_approval_or_edit_at_send_time(smtp):
 
 
 @pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
-async def test_replacement_during_review_invalidates_old_approval(smtp, mode):
+async def test_replacement_during_review_invalidates_old_approval(smtp, confirm_windows, mode):
     started, resume = asyncio.Event(), asyncio.Event()
 
     async def wait_for_user(*args):
@@ -156,6 +228,40 @@ async def test_replacement_during_review_invalidates_old_approval(smtp, mode):
             resume.set()
         with pytest.raises(ToolError):
             await sending
+    confirm_windows.assert_not_called()
+    smtp.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+async def test_replacement_during_windows_confirmation(smtp, confirm_windows, mode):
+    loop = asyncio.get_running_loop()
+    started, resume = asyncio.Event(), threading.Event()
+
+    def wait_for_user(*args):
+        loop.call_soon_threadsafe(started.set)
+        return resume.wait(5)
+
+    async def review(message, *args):
+        if "New version" in message:
+            return ElicitResult(action="decline")
+        return await approve()
+
+    confirm_windows.side_effect = wait_for_user
+    async with Client(live_server(), mode=mode, elicitation_handler=review) as client:
+        ref = await draft(client)
+        sending = asyncio.create_task(client.call_tool("send_approved_email", ref))
+        try:
+            async with asyncio.timeout(5):
+                await started.wait()
+                with pytest.raises(ToolError):
+                    await client.call_tool("send_approved_email", ref)
+                replacement = await draft(client, body="New version")
+                await client.call_tool("send_approved_email", replacement)
+        finally:
+            resume.set()
+        with pytest.raises(ToolError):
+            await sending
+    confirm_windows.assert_called_once()
     smtp.assert_not_called()
 
 
