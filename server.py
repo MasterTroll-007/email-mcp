@@ -7,6 +7,7 @@ import smtplib
 import ssl
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from email.headerregistry import Address
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from uuid import uuid4
@@ -67,9 +68,11 @@ def make_server(
     sender: str = "demo@example.org",
     reply_to: str | None = None,
     deliver: Callable[[EmailMessage], None] | None = None,
+    *,
+    sender_name: str = "",
 ) -> FastMCP:
     server = FastMCP("Email MCP", mask_error_details=True, strict_input_validation=True)
-    sender = mailbox(sender)
+    from_header = Address(display_name=sender_name.strip(), addr_spec=mailbox(sender))
     reply_to = mailbox(reply_to) if reply_to else None
     pending: Draft | None = None
 
@@ -96,7 +99,7 @@ def make_server(
         mode = "DEMO - no email will be sent" if deliver is None else "LIVE - send one email"
         reply = f"Reply-To: {reply_to}\n" if reply_to else ""
         preview = (
-            f"{mode}\nFrom: {sender}\n{reply}To: {draft.to}\nSubject: {draft.subject}\n\n"
+            f"{mode}\nFrom: {from_header}\n{reply}To: {draft.to}\nSubject: {draft.subject}\n\n"
             f"{draft.body}\n\n--- End of email ---\nType SEND to approve this exact message."
         )
         decision = await approve(ctx, draft, preview)
@@ -113,13 +116,13 @@ def make_server(
             return "Demo approved. No SMTP connection was made."
 
         message = EmailMessage()
-        message["From"] = sender
+        message["From"] = from_header
         message["To"] = draft.to
         if reply_to:
             message["Reply-To"] = reply_to
         message["Subject"] = draft.subject
         message["Date"] = formatdate(localtime=True)
-        message["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[1])
+        message["Message-ID"] = make_msgid(domain=from_header.domain)
         message.set_content(draft.body)
         try:
             await asyncio.to_thread(deliver, message)
@@ -133,9 +136,12 @@ def make_server(
 def live_server() -> FastMCP:
     host = os.getenv("SMTP_HOST")
     sender = os.getenv("SMTP_USER")
+    name = os.getenv("SMTP_FROM_NAME", "")
     password = os.getenv("SMTP_PASSWORD")
     if not host or not sender or not password:
         raise SystemExit("--live requires SMTP_HOST, SMTP_USER and SMTP_PASSWORD")
+    if not name.isprintable():
+        raise SystemExit("SMTP_FROM_NAME must be a single line of printable text")
 
     def deliver(message: EmailMessage) -> None:
         tls = ssl.create_default_context()
@@ -143,7 +149,7 @@ def live_server() -> FastMCP:
             smtp.login(sender, password)
             smtp.send_message(message)
 
-    return make_server(sender, os.getenv("SMTP_REPLY_TO"), deliver)
+    return make_server(sender, os.getenv("SMTP_REPLY_TO"), deliver, sender_name=name)
 
 
 def main() -> None:

@@ -22,6 +22,7 @@ def smtp(monkeypatch):
     # No test should need a real account or a connection to a mail provider.
     monkeypatch.setenv("SMTP_HOST", "smtp.example.org")
     monkeypatch.setenv("SMTP_USER", "sender@example.org")
+    monkeypatch.delenv("SMTP_FROM_NAME", raising=False)
     monkeypatch.setenv("SMTP_PASSWORD", "test-only")
     monkeypatch.setenv("SMTP_REPLY_TO", "replies@example.org")
     connection = MagicMock()
@@ -40,7 +41,10 @@ async def draft(client):
 
 
 @pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
-async def test_review_matches_delivery_and_cannot_be_replayed(smtp, mode):
+@pytest.mark.parametrize("name", [None, "Nováková, Alice"])
+async def test_review_matches_delivery_and_cannot_be_replayed(smtp, monkeypatch, mode, name):
+    if name:
+        monkeypatch.setenv("SMTP_FROM_NAME", name)
     previews = []
 
     async def review(message, *args):
@@ -63,7 +67,7 @@ async def test_review_matches_delivery_and_cannot_be_replayed(smtp, mode):
     smtp.return_value.send_message.assert_called_once()
     message = smtp.return_value.send_message.call_args.args[0]
     for header, value in {
-        "From": "sender@example.org",
+        "From": '"Nováková, Alice" <sender@example.org>' if name else "sender@example.org",
         "Reply-To": "replies@example.org",
         "To": MAIL["to"],
         "Subject": MAIL["subject"],
@@ -73,6 +77,13 @@ async def test_review_matches_delivery_and_cannot_be_replayed(smtp, mode):
     assert MAIL["body"] in previews[0]
     assert message.get_content() == MAIL["body"] + "\n"
     assert message.get_all("Cc") is None and message.get_all("Bcc") is None
+
+
+def test_sender_name_rejects_header_injection(monkeypatch, smtp):
+    monkeypatch.setenv("SMTP_FROM_NAME", "Alice\r\nBcc: other@example.org")
+    with pytest.raises(SystemExit, match="SMTP_FROM_NAME"):
+        live_server()
+    smtp.assert_not_called()
 
 
 @pytest.mark.parametrize("action", ["decline", "cancel", "wrong word"])

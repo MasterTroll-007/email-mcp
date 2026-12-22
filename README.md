@@ -81,6 +81,7 @@ the argument list. Restart the server and verify the **LIVE** label and sender b
 | --- | --- |
 | `SMTP_HOST` | Provider hostname without a URL scheme or port |
 | `SMTP_USER` | Login email address, also used as the sender |
+| `SMTP_FROM_NAME` | Optional display name in the review and From header. Leave blank to show only the address. |
 | `SMTP_PASSWORD` | SMTP password or provider-issued app password |
 | `SMTP_REPLY_TO` | Optional mailbox for replies |
 
